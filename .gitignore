@@ -6,4 +6,3 @@
 *.sqlog.zst
 go.work
 go.work.sum
-.kiro/*

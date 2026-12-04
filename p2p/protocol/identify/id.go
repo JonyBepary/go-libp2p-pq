@@ -45,7 +45,7 @@ const (
 	// ServiceName is the default identify service name
 	ServiceName = "libp2p.identify"
 
-	legacyIDSize          = 2 * 1024
+	legacyIDSize = 2 * 1024
 	// signedIDSize is sized to accommodate post-quantum SignedPeerRecords
 	// (ML-DSA-87 ~7.4 KiB + addrs, SLH-DSA-256f ~50 KiB).
 	signedIDSize          = 64 * 1024

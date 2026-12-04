@@ -13,14 +13,14 @@ import (
 
 var (
 	mlkem512X25519Scheme kem.Scheme = &fipsHybridKEM{
-		name:   "ML-KEM-512+X25519",
-		pq:     mlkem512.Scheme(),
-		ecdh:   hpke.KEM_X25519_HKDF_SHA256.Scheme(),
+		name: "ML-KEM-512+X25519",
+		pq:   mlkem512.Scheme(),
+		ecdh: hpke.KEM_X25519_HKDF_SHA256.Scheme(),
 	}
 	mlkem1024X448Scheme kem.Scheme = &fipsHybridKEM{
-		name:   "ML-KEM-1024+X448",
-		pq:     mlkem1024.Scheme(),
-		ecdh:   hpke.KEM_X448_HKDF_SHA512.Scheme(),
+		name: "ML-KEM-1024+X448",
+		pq:   mlkem1024.Scheme(),
+		ecdh: hpke.KEM_X448_HKDF_SHA512.Scheme(),
 	}
 )
 
@@ -45,12 +45,12 @@ type fipsHybridPrivKey struct {
 	ecdh   kem.PrivateKey
 }
 
-func (s *fipsHybridKEM) Name() string          { return s.name }
-func (s *fipsHybridKEM) PublicKeySize() int    { return s.pq.PublicKeySize() + s.ecdh.PublicKeySize() }
-func (s *fipsHybridKEM) PrivateKeySize() int   { return s.pq.PrivateKeySize() + s.ecdh.PrivateKeySize() }
-func (s *fipsHybridKEM) CiphertextSize() int   { return s.pq.CiphertextSize() + s.ecdh.CiphertextSize() }
-func (s *fipsHybridKEM) SharedKeySize() int    { return 32 }
-func (s *fipsHybridKEM) SeedSize() int         { return s.pq.SeedSize() + s.ecdh.SeedSize() }
+func (s *fipsHybridKEM) Name() string        { return s.name }
+func (s *fipsHybridKEM) PublicKeySize() int  { return s.pq.PublicKeySize() + s.ecdh.PublicKeySize() }
+func (s *fipsHybridKEM) PrivateKeySize() int { return s.pq.PrivateKeySize() + s.ecdh.PrivateKeySize() }
+func (s *fipsHybridKEM) CiphertextSize() int { return s.pq.CiphertextSize() + s.ecdh.CiphertextSize() }
+func (s *fipsHybridKEM) SharedKeySize() int  { return 32 }
+func (s *fipsHybridKEM) SeedSize() int       { return s.pq.SeedSize() + s.ecdh.SeedSize() }
 func (s *fipsHybridKEM) EncapsulationSeedSize() int {
 	return s.pq.EncapsulationSeedSize() + s.ecdh.EncapsulationSeedSize()
 }
