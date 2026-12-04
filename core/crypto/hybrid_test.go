@@ -2,14 +2,12 @@ package crypto_test
 
 import (
 	"bytes"
+	stded25519 "crypto/ed25519"
 	"crypto/rand"
 	"encoding/binary"
 	"testing"
 
-	"github.com/quantumcoinproject/circl/sign/ed25519"
-	"github.com/quantumcoinproject/circl/sign/hybridedmldsaslhdsa"
-	"github.com/quantumcoinproject/circl/sign/mldsa/mldsa44"
-	"github.com/quantumcoinproject/circl/sign/slhdsa"
+	"github.com/cloudflare/circl/sign/mldsa/mldsa44"
 	"golang.org/x/crypto/sha3"
 	"google.golang.org/protobuf/encoding/protowire"
 
@@ -47,7 +45,10 @@ func TestHybridKeyRoundTrip(t *testing.T) {
 	if !bytes.Equal(rawA, rawB) {
 		t.Fatal("public key changed across marshal/unmarshal")
 	}
-	t.Logf("hybrid public key: %d bytes, signature scheme: Ed25519 + ML-DSA-44 (compact)", len(rawA))
+	if len(rawA) != crypto.HybridEd25519MLDSA44PublicKeySize {
+		t.Fatalf("public key size = %d, want %d", len(rawA), crypto.HybridEd25519MLDSA44PublicKeySize)
+	}
+	t.Logf("hybrid public key: %d bytes (Ed25519 + ML-DSA-44 via cloudflare/circl)", len(rawA))
 
 	privBytes, err := crypto.MarshalPrivateKey(priv)
 	if err != nil {
@@ -63,13 +64,16 @@ func TestHybridKeyRoundTrip(t *testing.T) {
 	if err != nil {
 		t.Fatalf("sign: %v", err)
 	}
+	if len(sig) != crypto.HybridEd25519MLDSA44SignatureSize {
+		t.Fatalf("signature size = %d, want %d", len(sig), crypto.HybridEd25519MLDSA44SignatureSize)
+	}
 	ok, err := pubBack.Verify(message, sig)
 	if err != nil || !ok {
 		t.Fatalf("verify failed (ok=%v err=%v)", ok, err)
 	}
 	t.Logf("hybrid signature: %d bytes", len(sig))
 
-	// Wrong message, wrong key, and a tampered signature must all fail.
+	// Wrong message, wrong key, tampered Ed25519 half, and tampered ML-DSA half must all fail.
 	if ok, _ := pubBack.Verify([]byte("other message"), sig); ok {
 		t.Fatal("signature verified for a different message")
 	}
@@ -77,10 +81,15 @@ func TestHybridKeyRoundTrip(t *testing.T) {
 	if ok, _ := otherPub.Verify(message, sig); ok {
 		t.Fatal("signature verified under an unrelated key")
 	}
-	bad := append([]byte(nil), sig...)
-	bad[len(bad)-1] ^= 0xFF
-	if ok, _ := pubBack.Verify(message, bad); ok {
-		t.Fatal("tampered signature accepted")
+	badEd := append([]byte(nil), sig...)
+	badEd[0] ^= 0xFF
+	if ok, _ := pubBack.Verify(message, badEd); ok {
+		t.Fatal("tampered Ed25519 component accepted")
+	}
+	badML := append([]byte(nil), sig...)
+	badML[len(badML)-1] ^= 0xFF
+	if ok, _ := pubBack.Verify(message, badML); ok {
+		t.Fatal("tampered ML-DSA-44 component accepted")
 	}
 }
 
@@ -148,10 +157,9 @@ func TestHybridKeyPeerID(t *testing.T) {
 	}
 }
 
-// TestHybridKeySubstitutionRejected verifies that the BUFF public-key binding
-// in hybridDigest defeats FINDING-001 (transplanting a victim's Ed25519
-// signature component into a composite public key containing attacker-chosen
-// ML-DSA-44 and SLH-DSA components).
+// TestHybridKeySubstitutionRejected verifies that BUFF public-key binding
+// defeats key-substitution attacks (pairing a victim's Ed25519 signature half
+// with an attacker's ML-DSA-44 key or vice versa).
 func TestHybridKeySubstitutionRejected(t *testing.T) {
 	victimPriv, victimPub := hybridKey(t)
 	msg := []byte("consensus vote preimage")
@@ -165,35 +173,22 @@ func TestHybridKeySubstitutionRejected(t *testing.T) {
 		t.Fatalf("victim raw: %v", err)
 	}
 
-	// Lift the victim's 64-byte Ed25519 component from the compact signature.
-	stolenEdSig := append([]byte(nil), victimSig[2:2+hybridedmldsaslhdsa.ED25519_SIG_LENGTH]...)
+	stolenEdSig := append([]byte(nil), victimSig[:stded25519.SignatureSize]...)
 
-	// Attacker generates honest ML-DSA-44 and SLH-DSA-SHAKE-256f keys and
-	// builds a parasitic composite public key pk' = victimEd || attML || attSLH.
 	mlPub, mlPriv, err := mldsa44.GenerateKey(rand.Reader)
 	if err != nil {
 		t.Fatalf("attacker mldsa: %v", err)
 	}
-	slhPub, _, err := slhdsa.GenerateKey(rand.Reader, slhdsa.SHAKE_256f)
-	if err != nil {
-		t.Fatalf("attacker slhdsa: %v", err)
-	}
-	slhPubBytes, err := slhPub.MarshalBinary()
-	if err != nil {
-		t.Fatalf("marshal slhdsa: %v", err)
-	}
 
-	forgedPubBytes := make([]byte, 0, hybridedmldsaslhdsa.PublicKeySize)
-	forgedPubBytes = append(forgedPubBytes, victimPubBytes[:ed25519.PublicKeySize]...)
+	forgedPubBytes := make([]byte, 0, crypto.HybridEd25519MLDSA44PublicKeySize)
+	forgedPubBytes = append(forgedPubBytes, victimPubBytes[:stded25519.PublicKeySize]...)
 	forgedPubBytes = append(forgedPubBytes, mlPub.Bytes()...)
-	forgedPubBytes = append(forgedPubBytes, slhPubBytes...)
 
 	forgedPub, err := crypto.UnmarshalHybridEd25519MLDSA44PublicKey(forgedPubBytes)
 	if err != nil {
 		t.Fatalf("unmarshal forged composite pubkey: %v", err)
 	}
 
-	// Compute the BUFF digest that Verify will expect under forgedPub.
 	h := sha3.New256()
 	_, _ = h.Write([]byte(crypto.HybridDomainSeparator))
 	var pkLen [4]byte
@@ -203,17 +198,14 @@ func TestHybridKeySubstitutionRejected(t *testing.T) {
 	_, _ = h.Write(msg)
 	forgedDigest := h.Sum(nil)
 
-	ctx := append([]byte{hybridedmldsaslhdsa.ED25519_MLDSA_SLHDSA_COMPACT_ID}, slhPubBytes...)
 	var mlSig [mldsa44.SignatureSize]byte
-	if err := mldsa44.Sign(mlPriv, forgedDigest, ctx, rand.Reader, mlSig[:]); err != nil {
+	if err := mldsa44.SignTo(mlPriv, forgedDigest, []byte(crypto.HybridDomainSeparator), true, mlSig[:]); err != nil {
 		t.Fatalf("attacker mldsa sign: %v", err)
 	}
 
-	forgedSig := make([]byte, 0, hybridedmldsaslhdsa.CompactSigLength)
-	forgedSig = append(forgedSig, hybridedmldsaslhdsa.ED25519_MLDSA_SLHDSA_COMPACT_ID, byte(hybridedmldsaslhdsa.CRYPTO_MSG_LENGTH))
+	forgedSig := make([]byte, 0, crypto.HybridEd25519MLDSA44SignatureSize)
 	forgedSig = append(forgedSig, stolenEdSig...)
 	forgedSig = append(forgedSig, mlSig[:]...)
-	forgedSig = append(forgedSig, forgedDigest...)
 
 	if ok, _ := forgedPub.Verify(msg, forgedSig); ok {
 		t.Fatal("key-substituted hybrid signature verified despite BUFF public-key binding")
