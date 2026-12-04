@@ -1,6 +1,7 @@
 package libp2ptls
 
 import (
+	"crypto/tls"
 	"crypto/x509"
 	"encoding/hex"
 	"testing"
@@ -109,4 +110,18 @@ func TestVectors(t *testing.T) {
 			require.Equal(t, expectedID, id)
 		})
 	}
+}
+
+func TestWithPQKEMGroupsPreservesClassicalFallback(t *testing.T) {
+	_, key := createPeer(t)
+	id, err := NewIdentity(key, WithPQKEMGroups(PQKEMGroupX25519MLKEM768))
+	require.NoError(t, err)
+
+	expected := []tls.CurveID{
+		tls.X25519MLKEM768,
+		tls.X25519,
+		tls.CurveP256,
+		tls.CurveP384,
+	}
+	require.Equal(t, expected, id.config.CurvePreferences)
 }

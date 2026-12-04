@@ -91,6 +91,12 @@ func KeyTypeForAlgorithm(alg uint32) (pb.KeyType, bool) {
 //     than resolved by picking a winner.
 func resolveKeyType(legacy pb.KeyType, algorithm *uint32) (pb.KeyType, error) {
 	if algorithm == nil {
+		if legacy == pb.KeyType_ALGORITHM_EXT {
+			return 0, fmt.Errorf("%w: ALGORITHM_EXT requires the 4-byte Algorithm field", ErrBadKeyType)
+		}
+		if _, isPQ := AlgorithmForKeyType(legacy); isPQ {
+			return 0, fmt.Errorf("%w: post-quantum key type %s requires the 4-byte Algorithm field", ErrBadKeyType, legacy)
+		}
 		return legacy, nil
 	}
 	kt, ok := KeyTypeForAlgorithm(*algorithm)

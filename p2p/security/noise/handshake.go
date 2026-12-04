@@ -30,6 +30,14 @@ const payloadSigPrefix = "noise-libp2p-static-key:"
 // All noise session share a fixed cipher suite
 var cipherSuite = noise.NewCipherSuite(noise.DH25519, noise.CipherChaChaPoly, noise.HashSHA256)
 
+// emptyExtensionsDigest is extensionsDigest(nil), used as the canonical stage-0
+// digest when no stage-0 extensions were sent.
+var emptyExtensionsDigest = extensionsDigest(nil)
+
+func hasPQExtension(ext *pb.NoiseExtensions) bool {
+	return ext != nil && (len(ext.GetPqKemPubkey()) > 0 || len(ext.GetPqKemCiphertext()) > 0 || ext.GetPqKemAlgorithm() != "")
+}
+
 // runHandshake exchanges handshake messages with the remote peer to establish
 // a noise-libp2p session. It blocks until the handshake completes or fails.
 func (s *secureSession) runHandshake(ctx context.Context) (err error) {
@@ -77,7 +85,7 @@ func (s *secureSession) runHandshake(ctx context.Context) (err error) {
 		// the public key in the stage 0 payload (unencrypted in XX pattern).
 		var kemPrivKey kem.PrivateKey
 		var stage0Payload []byte
-		var stage0Digest [32]byte // digest of the extensions we send in stage 0
+		stage0Digest := emptyExtensionsDigest // digest of the extensions we send in stage 0
 		if s.pqKEMEnabled {
 			kemScheme, algName, err := kemSchemeForAlgorithm(s.kemAlgorithm)
 			if err != nil {
@@ -122,6 +130,7 @@ func (s *secureSession) runHandshake(ctx context.Context) (err error) {
 
 		// If PQ KEM is enabled, decapsulate the ciphertext from stage 1 extensions.
 		var kemSharedSecret []byte
+		var negotiatedAlg string
 		if kemPrivKey != nil && (rcvdEd == nil || len(rcvdEd.GetPqKemCiphertext()) == 0) && s.requirePQKEM {
 			// We advertised a KEM key and the peer returned no ciphertext. An
 			// active attacker can strip the extension, so this is where a silent
@@ -129,7 +138,7 @@ func (s *secureSession) runHandshake(ctx context.Context) (err error) {
 			return fmt.Errorf("pq kem required, but the peer returned no ciphertext (possible downgrade)")
 		}
 		if kemPrivKey != nil && rcvdEd != nil && len(rcvdEd.GetPqKemCiphertext()) > 0 {
-			kemScheme, _, err := kemSchemeForAlgorithm(s.kemAlgorithm)
+			kemScheme, algName, err := kemSchemeForAlgorithm(s.kemAlgorithm)
 			if err != nil {
 				return err
 			}
@@ -137,6 +146,7 @@ func (s *secureSession) runHandshake(ctx context.Context) (err error) {
 			if err != nil {
 				return fmt.Errorf("pq kem decapsulation failed: %w", err)
 			}
+			negotiatedAlg = algName
 		}
 
 		if s.initiatorEarlyDataHandler != nil {
@@ -159,9 +169,9 @@ func (s *secureSession) runHandshake(ctx context.Context) (err error) {
 			return fmt.Errorf("error sending handshake message: %w", err)
 		}
 
-		// Mix the PQ KEM shared secret into the session cipher states.
+		// Mix the PQ KEM shared secret and Noise transcript hash into session cipher states.
 		if len(kemSharedSecret) > 0 {
-			if err := s.mixKEMSecret(kemSharedSecret); err != nil {
+			if err := s.mixKEMSecret(kemSharedSecret, negotiatedAlg, hs.ChannelBinding()); err != nil {
 				return fmt.Errorf("pq kem mix key failed: %w", err)
 			}
 		}
@@ -176,24 +186,47 @@ func (s *secureSession) runHandshake(ctx context.Context) (err error) {
 		// Parse stage 0 payload for PQ KEM public key (if present).
 		var kemSharedSecret []byte
 		var kemCiphertext []byte
-		var stage0Digest [32]byte // digest of the extensions the initiator sent
+		var negotiatedAlg string
+		stage0Digest := emptyExtensionsDigest // digest of the extensions the initiator sent
 		if len(stage0Plaintext) > 0 {
 			stage0Payload := new(pb.NoiseHandshakePayload)
-			if err := proto.Unmarshal(stage0Plaintext, stage0Payload); err == nil {
+			if err := proto.Unmarshal(stage0Plaintext, stage0Payload); err != nil {
+				if s.requirePQKEM {
+					return fmt.Errorf("malformed stage 0 handshake payload: %w", err)
+				}
+			} else {
 				ext := stage0Payload.GetExtensions()
 				stage0Digest = extensionsDigest(ext)
 				if ext != nil && len(ext.GetPqKemPubkey()) > 0 {
 					algName := ext.GetPqKemAlgorithm()
+					if s.requirePQKEM && s.pqKEMEnabled {
+						_, expectedAlg, err := kemSchemeForAlgorithm(s.kemAlgorithm)
+						if err != nil {
+							return err
+						}
+						if algName != expectedAlg {
+							return fmt.Errorf("pq kem algorithm mismatch: peer offered %q, required %q", algName, expectedAlg)
+						}
+					}
 					kemScheme, err := kemSchemeByName(algName)
-					if err == nil {
+					if err != nil {
+						if s.requirePQKEM {
+							return fmt.Errorf("unsupported pq kem algorithm %q: %w", algName, err)
+						}
+					} else {
 						kemPub, err := kemScheme.UnmarshalBinaryPublicKey(ext.GetPqKemPubkey())
-						if err == nil {
+						if err != nil {
+							if s.requirePQKEM {
+								return fmt.Errorf("invalid pq kem public key for %q: %w", algName, err)
+							}
+						} else {
 							ct, ss, err := kemScheme.Encapsulate(kemPub)
 							if err != nil {
 								return fmt.Errorf("pq kem encapsulation failed: %w", err)
 							}
 							kemSharedSecret = ss
 							kemCiphertext = ct
+							negotiatedAlg = algName
 						}
 					}
 				}
@@ -237,9 +270,9 @@ func (s *secureSession) runHandshake(ctx context.Context) (err error) {
 			}
 		}
 
-		// Mix the PQ KEM shared secret into the session cipher states.
+		// Mix the PQ KEM shared secret and Noise transcript hash into session cipher states.
 		if len(kemSharedSecret) > 0 {
-			if err := s.mixKEMSecret(kemSharedSecret); err != nil {
+			if err := s.mixKEMSecret(kemSharedSecret, negotiatedAlg, hs.ChannelBinding()); err != nil {
 				return fmt.Errorf("pq kem mix key failed: %w", err)
 			}
 		}
@@ -264,31 +297,30 @@ func (s *secureSession) finishHandshake() error {
 // which is exactly the silent classical fallback.
 func (s *secureSession) PQKEMNegotiated() bool { return s.pqKEMNegotiated }
 
-// PQKEMAlgorithmName returns the configured KEM algorithm name.
+// PQKEMAlgorithmName returns the KEM algorithm negotiated for this session, or
+// empty string if PQ KEM was not negotiated.
 func (s *secureSession) PQKEMAlgorithmName() string {
-	if !s.pqKEMEnabled {
-		return ""
+	if s.pqKEMNegotiated {
+		return s.negotiatedKEMAlg
 	}
-	_, name, err := kemSchemeForAlgorithm(s.kemAlgorithm)
-	if err != nil {
-		return ""
-	}
-	return name
+	return ""
 }
 
-func (s *secureSession) mixKEMSecret(kemSharedSecret []byte) error {
+func (s *secureSession) mixKEMSecret(kemSharedSecret []byte, algName string, channelBinding []byte) error {
 	s.pqKEMNegotiated = true
-	// Derive new keys by mixing the KEM shared secret with the current cipher keys.
-	// We use HKDF-SHA256 with the KEM shared secret as the IKM and the current
-	// enc/dec keys as the salt to produce new enc/dec keys.
+	s.negotiatedKEMAlg = algName
+	// Derive new keys by mixing the KEM shared secret and Noise handshake
+	// transcript hash (hs.ChannelBinding) with the current cipher keys.
+	// Binding the handshake transcript ensures IND-CCA2 security even for
+	// concatenation-based hybrid KEMs (such as X25519MLKEM768).
 	encKey := s.enc.UnsafeKey()
 	decKey := s.dec.UnsafeKey()
 
-	newEncKey, err := hkdfDeriveKey(encKey[:], kemSharedSecret)
+	newEncKey, err := hkdfDeriveKey(encKey[:], kemSharedSecret, channelBinding)
 	if err != nil {
 		return err
 	}
-	newDecKey, err := hkdfDeriveKey(decKey[:], kemSharedSecret)
+	newDecKey, err := hkdfDeriveKey(decKey[:], kemSharedSecret, channelBinding)
 	if err != nil {
 		return err
 	}
@@ -299,10 +331,14 @@ func (s *secureSession) mixKEMSecret(kemSharedSecret []byte) error {
 }
 
 // hkdfDeriveKey derives a 32-byte key using HKDF-SHA256 with the given
-// input key material (ikm) and salt.
-func hkdfDeriveKey(salt, ikm []byte) ([32]byte, error) {
+// input key material (ikm), salt, and Noise handshake channel binding.
+func hkdfDeriveKey(salt, ikm, channelBinding []byte) ([32]byte, error) {
 	var out [32]byte
-	r := hkdf.New(sha256.New, ikm, salt, []byte("noise-libp2p-pq-kem"))
+	const label = "noise-libp2p-pq-kem:"
+	info := make([]byte, 0, len(label)+len(channelBinding))
+	info = append(info, label...)
+	info = append(info, channelBinding...)
+	r := hkdf.New(sha256.New, ikm, salt, info)
 	if _, err := io.ReadFull(r, out[:]); err != nil {
 		return out, err
 	}
@@ -406,6 +442,11 @@ func extensionsDigest(ext *pb.NoiseExtensions) [32]byte {
 		_, _ = h.Write(l[:])
 		_, _ = h.Write(b)
 	}
+	writeCount := func(n int) {
+		var c [4]byte
+		binary.BigEndian.PutUint32(c[:], uint32(n))
+		_, _ = h.Write(c[:])
+	}
 	// A nil extension and an empty extension message must hash identically,
 	// otherwise a peer that sends an empty message instead of omitting it would
 	// fail the binding check.
@@ -415,10 +456,14 @@ func extensionsDigest(ext *pb.NoiseExtensions) [32]byte {
 	write([]byte(ext.GetPqKemAlgorithm()))
 	write(ext.GetPqKemPubkey())
 	write(ext.GetPqKemCiphertext())
-	for _, muxer := range ext.GetStreamMuxers() {
+	muxers := ext.GetStreamMuxers()
+	writeCount(len(muxers))
+	for _, muxer := range muxers {
 		write([]byte(muxer))
 	}
-	for _, hash := range ext.GetWebtransportCerthashes() {
+	hashes := ext.GetWebtransportCerthashes()
+	writeCount(len(hashes))
+	for _, hash := range hashes {
 		write(hash)
 	}
 	var out [32]byte
@@ -426,9 +471,19 @@ func extensionsDigest(ext *pb.NoiseExtensions) [32]byte {
 	return out
 }
 
-// generateHandshakePayload creates a libp2p handshake payload with a
-// signature of our static noise key, the digest of the peer's stage-0
-// extensions, and the digest of the extensions we are sending.
+func (s *secureSession) shouldSignBoundExtensions(ext *pb.NoiseExtensions, stage0Digest [32]byte) bool {
+	if s.peerUsedLegacySig {
+		return false
+	}
+	return s.requirePQKEM || stage0Digest != emptyExtensionsDigest || hasPQExtension(ext)
+}
+
+// generateHandshakePayload creates a libp2p handshake payload. When PQ KEM is
+// offered, negotiated, or required, the signature covers the D-23 bound
+// preimage (prefix || localStatic || stage0Digest || ownDigest). For pure
+// classical handshakes (or fallback replies to an unmodified upstream libp2p
+// peer when PQ is optional), it signs the standard 56-byte libp2p /noise
+// preimage so upstream go/rust/js-libp2p peers interoperate cleanly.
 func (s *secureSession) generateHandshakePayload(localStatic noise.DHKey, ext *pb.NoiseExtensions, stage0Digest [32]byte) ([]byte, error) {
 	// obtain the public key from the handshake session, so we can sign it with
 	// our libp2p secret key.
@@ -437,15 +492,14 @@ func (s *secureSession) generateHandshakePayload(localStatic noise.DHKey, ext *p
 		return nil, fmt.Errorf("error serializing libp2p identity key: %w", err)
 	}
 
-	// prepare payload to sign; perform signature. The preimage binds the static
-	// Noise key, the extensions this peer sent in stage 0 (if any) and the
-	// extensions carried in this payload, so KEM material is authenticated.
-	ownDigest := extensionsDigest(ext)
 	toSign := make([]byte, 0, len(payloadSigPrefix)+len(localStatic.Public)+64)
 	toSign = append(toSign, payloadSigPrefix...)
 	toSign = append(toSign, localStatic.Public...)
-	toSign = append(toSign, stage0Digest[:]...)
-	toSign = append(toSign, ownDigest[:]...)
+	if s.shouldSignBoundExtensions(ext, stage0Digest) {
+		ownDigest := extensionsDigest(ext)
+		toSign = append(toSign, stage0Digest[:]...)
+		toSign = append(toSign, ownDigest[:]...)
+	}
 	signedPayload, err := s.localKey.Sign(toSign)
 	if err != nil {
 		return nil, fmt.Errorf("error signing handshake payload: %w", err)
@@ -489,9 +543,10 @@ func (s *secureSession) handleRemoteHandshakePayload(payload []byte, remoteStati
 		return nil, sec.ErrPeerIDMismatch{Expected: s.remoteID, Actual: id}
 	}
 
-	// verify payload is signed by asserted remote libp2p key.
+	// verify payload is signed by asserted remote libp2p key (try D-23 bound preimage first).
 	sig := nhp.GetIdentitySig()
-	remoteExtDigest := extensionsDigest(nhp.GetExtensions())
+	remoteExt := nhp.GetExtensions()
+	remoteExtDigest := extensionsDigest(remoteExt)
 	msg := make([]byte, 0, len(payloadSigPrefix)+len(remoteStatic)+64)
 	msg = append(msg, payloadSigPrefix...)
 	msg = append(msg, remoteStatic...)
@@ -500,7 +555,23 @@ func (s *secureSession) handleRemoteHandshakePayload(payload []byte, remoteStati
 	ok, err := remotePubKey.Verify(msg, sig)
 	if err != nil {
 		return nil, fmt.Errorf("error verifying signature: %w", err)
-	} else if !ok {
+	}
+	// Allow standard 56-byte upstream /noise signatures only when PQ KEM is not
+	// required, no PQ extension fields are carried in this payload, and either
+	// we are the initiator receiving stage 1 from an unmodified peer or stage 0
+	// carried no PQ extensions.
+	if !ok && !s.requirePQKEM && !hasPQExtension(remoteExt) && (s.initiator || stage0Digest == emptyExtensionsDigest) {
+		legacyMsg := msg[:len(payloadSigPrefix)+len(remoteStatic)]
+		legacyOK, legacyErr := remotePubKey.Verify(legacyMsg, sig)
+		if legacyErr != nil {
+			return nil, fmt.Errorf("error verifying legacy signature: %w", legacyErr)
+		}
+		if legacyOK {
+			ok = true
+			s.peerUsedLegacySig = true
+		}
+	}
+	if !ok {
 		return nil, fmt.Errorf("handshake signature invalid")
 	}
 

@@ -2,13 +2,20 @@ package noise
 
 import (
 	"context"
+	"crypto/rand"
+	"encoding/binary"
+	"io"
 	"net"
 	"testing"
 
+	"github.com/flynn/noise"
 	"github.com/libp2p/go-libp2p/core/crypto"
 	"github.com/libp2p/go-libp2p/core/peer"
+	"github.com/libp2p/go-libp2p/core/protocol"
 	"github.com/libp2p/go-libp2p/core/sec"
+	tptu "github.com/libp2p/go-libp2p/p2p/net/upgrader"
 	"github.com/libp2p/go-libp2p/p2p/security/noise/pb"
+	"google.golang.org/protobuf/proto"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -329,6 +336,7 @@ func TestClassicalResponderAnswersPQOffer(t *testing.T) {
 
 	require.True(t, initConn.PQKEMNegotiated())
 	require.True(t, respConn.PQKEMNegotiated())
+	require.Equal(t, "X-Wing", respConn.PQKEMAlgorithmName())
 }
 
 func TestPQKEMRequiredAcceptsPQPeer(t *testing.T) {
@@ -341,4 +349,237 @@ func TestPQKEMRequiredAcceptsPQPeer(t *testing.T) {
 
 	require.True(t, initConn.PQKEMNegotiated())
 	require.True(t, respConn.PQKEMNegotiated())
+	require.Equal(t, "X-Wing", respConn.PQKEMAlgorithmName())
+}
+
+// A responder configured with WithPQKEM(alg) + WithRequiredPQKEM() must reject
+// an initiator offering a different/weaker KEM algorithm, whereas an optional
+// responder answers the offer and reports the negotiated algorithm accurately.
+func TestPQKEMAlgorithmDowngradeRejectedWhenRequired(t *testing.T) {
+	initErr, respErr := connectExpectingFailure(t,
+		[]SessionOption{WithPQKEM(KEMAlgorithmMLKEM512X25519), WithRequiredPQKEM()},
+		[]SessionOption{WithPQKEM(KEMAlgorithmMLKEM1024X448), WithRequiredPQKEM()},
+	)
+	require.Error(t, respErr, "required ML-KEM-1024 responder accepted ML-KEM-512 offer")
+	t.Logf("downgrade rejected: responder=%v initiator=%v", respErr, initErr)
+
+	// Optional mode: capability follows the offer and reports negotiated algorithm.
+	initConn, respConn := connectWithSessionOptions(t,
+		[]SessionOption{WithPQKEM(KEMAlgorithmMLKEM512X25519)},
+		[]SessionOption{WithPQKEM(KEMAlgorithmMLKEM1024X448)},
+	)
+	defer initConn.Close()
+	defer respConn.Close()
+	require.Equal(t, "ML-KEM-512+X25519", initConn.PQKEMAlgorithmName())
+	require.Equal(t, "ML-KEM-512+X25519", respConn.PQKEMAlgorithmName())
+}
+
+// TestSessionTransportPreservesEarlyMuxerNegotiation ensures WithSessionOptions
+// negotiates StreamMuxers in 0-RTT just like Transport.
+func TestSessionTransportPreservesEarlyMuxerNegotiation(t *testing.T) {
+	priv1, _, err := crypto.GenerateEd25519Key(rand.Reader)
+	require.NoError(t, err)
+	priv2, _, err := crypto.GenerateEd25519Key(rand.Reader)
+	require.NoError(t, err)
+
+	muxers := []tptu.StreamMuxer{{ID: protocol.ID("/yamux/1.0.0")}}
+	t1, err := New(ID, priv1, muxers)
+	require.NoError(t, err)
+	t2, err := New(ID, priv2, muxers)
+	require.NoError(t, err)
+
+	st1, err := t1.WithSessionOptions(WithPQKEM(KEMAlgorithmXWing))
+	require.NoError(t, err)
+	st2, err := t2.WithSessionOptions(WithPQKEM(KEMAlgorithmXWing))
+	require.NoError(t, err)
+
+	init, resp := newConnPair(t)
+	var initConn sec.SecureConn
+	var initErr error
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		initConn, initErr = st1.SecureOutbound(context.Background(), init, t2.localID)
+	}()
+	respConn, respErr := st2.SecureInbound(context.Background(), resp, "")
+	<-done
+	require.NoError(t, initErr)
+	require.NoError(t, respErr)
+	defer initConn.Close()
+	defer respConn.Close()
+
+	require.Equal(t, protocol.ID("/yamux/1.0.0"), initConn.ConnState().StreamMultiplexer)
+	require.True(t, initConn.ConnState().UsedEarlyMuxerNegotiation)
+	require.Equal(t, protocol.ID("/yamux/1.0.0"), respConn.ConnState().StreamMultiplexer)
+}
+
+// runVanillaUpstreamPeer simulates an unmodified upstream go-libp2p /noise peer
+// that signs ONLY the 56-byte ("noise-libp2p-static-key:" || static_pubkey)
+// preimage and ignores PQ KEM extension fields.
+func runVanillaUpstreamPeer(t *testing.T, conn net.Conn, idKey crypto.PrivKey, initiator bool) (*noise.CipherState, *noise.CipherState, error) {
+	t.Helper()
+	kp, err := noise.DH25519.GenerateKeypair(rand.Reader)
+	if err != nil {
+		return nil, nil, err
+	}
+	hs, err := noise.NewHandshakeState(noise.Config{
+		CipherSuite:   cipherSuite,
+		Pattern:       noise.HandshakeXX,
+		Initiator:     initiator,
+		StaticKeypair: kp,
+	})
+	if err != nil {
+		return nil, nil, err
+	}
+	writeFrame := func(payload []byte) (*noise.CipherState, *noise.CipherState, error) {
+		msg, cs1, cs2, err := hs.WriteMessage(nil, payload)
+		if err != nil {
+			return nil, nil, err
+		}
+		frame := make([]byte, 2+len(msg))
+		binary.BigEndian.PutUint16(frame[:2], uint16(len(msg)))
+		copy(frame[2:], msg)
+		_, err = conn.Write(frame)
+		return cs1, cs2, err
+	}
+	readFrame := func() ([]byte, *noise.CipherState, *noise.CipherState, error) {
+		var lenBuf [2]byte
+		if _, err := io.ReadFull(conn, lenBuf[:]); err != nil {
+			return nil, nil, nil, err
+		}
+		buf := make([]byte, binary.BigEndian.Uint16(lenBuf[:]))
+		if _, err := io.ReadFull(conn, buf); err != nil {
+			return nil, nil, nil, err
+		}
+		return hs.ReadMessage(nil, buf)
+	}
+	makeLegacyPayload := func() ([]byte, error) {
+		pubBytes, err := crypto.MarshalPublicKey(idKey.GetPublic())
+		if err != nil {
+			return nil, err
+		}
+		sig, err := idKey.Sign(append([]byte(payloadSigPrefix), kp.Public...))
+		if err != nil {
+			return nil, err
+		}
+		return proto.Marshal(&pb.NoiseHandshakePayload{
+			IdentityKey: pubBytes,
+			IdentitySig: sig,
+			Extensions:  &pb.NoiseExtensions{StreamMuxers: []string{"/yamux/1.0.0"}},
+		})
+	}
+	verifyLegacyPayload := func(pt []byte) error {
+		nhp := new(pb.NoiseHandshakePayload)
+		if err := proto.Unmarshal(pt, nhp); err != nil {
+			return err
+		}
+		rpk, err := crypto.UnmarshalPublicKey(nhp.GetIdentityKey())
+		if err != nil {
+			return err
+		}
+		ok, err := rpk.Verify(append([]byte(payloadSigPrefix), hs.PeerStatic()...), nhp.GetIdentitySig())
+		if err != nil {
+			return err
+		}
+		if !ok {
+			return io.ErrUnexpectedEOF
+		}
+		return nil
+	}
+
+	if initiator {
+		if _, _, err := writeFrame(nil); err != nil {
+			return nil, nil, err
+		}
+		pt, _, _, err := readFrame()
+		if err != nil {
+			return nil, nil, err
+		}
+		if err := verifyLegacyPayload(pt); err != nil {
+			return nil, nil, err
+		}
+		p2, err := makeLegacyPayload()
+		if err != nil {
+			return nil, nil, err
+		}
+		return writeFrame(p2)
+	}
+
+	// Responder: read stage 0 (ignoring any PQ payload), send legacy stage 1, read legacy stage 2.
+	if _, _, _, err := readFrame(); err != nil {
+		return nil, nil, err
+	}
+	p1, err := makeLegacyPayload()
+	if err != nil {
+		return nil, nil, err
+	}
+	if _, _, err := writeFrame(p1); err != nil {
+		return nil, nil, err
+	}
+	pt2, cs1, cs2, err := readFrame()
+	if err != nil {
+		return nil, nil, err
+	}
+	if err := verifyLegacyPayload(pt2); err != nil {
+		return nil, nil, err
+	}
+	return cs2, cs1, nil
+}
+
+// TestUpstreamVanillaNoiseInterop proves real wire interoperability with an
+// unmodified upstream libp2p /noise peer in both outbound and inbound directions
+// when PQ KEM is optional, and rejection when WithRequiredPQKEM is set.
+func TestUpstreamVanillaNoiseInterop(t *testing.T) {
+	forkTransport := newTestTransport(t, crypto.MLDSA65, 0)
+	vanillaPriv, _, err := crypto.GenerateEd25519Key(rand.Reader)
+	require.NoError(t, err)
+	vanillaID, err := peer.IDFromPrivateKey(vanillaPriv)
+	require.NoError(t, err)
+
+	// 1. Fork initiator (WithPQKEM preferred) -> Vanilla upstream responder.
+	t.Run("OutboundToVanillaResponder", func(t *testing.T) {
+		forkST, err := forkTransport.WithSessionOptions(WithPQKEM(KEMAlgorithmXWing))
+		require.NoError(t, err)
+		c1, c2 := newConnPair(t)
+		done := make(chan error, 1)
+		go func() {
+			_, _, err := runVanillaUpstreamPeer(t, c2, vanillaPriv, false)
+			done <- err
+		}()
+		secConn, err := forkST.SecureOutbound(context.Background(), c1, vanillaID)
+		require.NoError(t, err)
+		require.NoError(t, <-done)
+		defer secConn.Close()
+		require.False(t, secConn.(*secureSession).PQKEMNegotiated())
+	})
+
+	// 2. Vanilla upstream initiator -> Fork responder (WithPQKEM preferred).
+	t.Run("InboundFromVanillaInitiator", func(t *testing.T) {
+		forkST, err := forkTransport.WithSessionOptions(WithPQKEM(KEMAlgorithmXWing))
+		require.NoError(t, err)
+		c1, c2 := newConnPair(t)
+		done := make(chan error, 1)
+		go func() {
+			_, _, err := runVanillaUpstreamPeer(t, c1, vanillaPriv, true)
+			done <- err
+		}()
+		secConn, err := forkST.SecureInbound(context.Background(), c2, "")
+		require.NoError(t, err)
+		require.NoError(t, <-done)
+		defer secConn.Close()
+		require.False(t, secConn.(*secureSession).PQKEMNegotiated())
+	})
+
+	// 3. Fork initiator (WithRequiredPQKEM) -> Vanilla upstream responder MUST fail.
+	t.Run("OutboundRequiredRejectsVanillaResponder", func(t *testing.T) {
+		forkST, err := forkTransport.WithSessionOptions(WithPQKEM(KEMAlgorithmXWing), WithRequiredPQKEM())
+		require.NoError(t, err)
+		c1, c2 := newConnPair(t)
+		go func() {
+			_, _, _ = runVanillaUpstreamPeer(t, c2, vanillaPriv, false)
+			_ = c2.Close()
+		}()
+		_, err = forkST.SecureOutbound(context.Background(), c1, vanillaID)
+		require.Error(t, err)
+	})
 }

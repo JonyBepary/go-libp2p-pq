@@ -36,7 +36,8 @@ const (
 	relayHopTag      = "relay-v2-hop"
 	relayHopTagValue = 2
 
-	maxMessageSize = 4096
+	// maxMessageSize accommodates post-quantum reservation vouchers (ML-DSA / SLH-DSA).
+	maxMessageSize = 64 * 1024
 )
 
 var log = logging.Logger("relay")

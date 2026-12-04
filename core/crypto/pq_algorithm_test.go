@@ -271,3 +271,87 @@ func TestAlgorithmExtMarkerAccepted(t *testing.T) {
 		t.Fatalf("type = %s, want MLDSA65", got.Type())
 	}
 }
+
+func TestPQKeyTypeWithoutAlgorithmRejected(t *testing.T) {
+	_, pub := mlDSA65(t)
+	raw, err := pub.Raw()
+	if err != nil {
+		t.Fatalf("raw: %v", err)
+	}
+
+	_, err = crypto.PublicKeyFromProto(&pb.PublicKey{
+		Type: pb.KeyType_MLDSA65.Enum(),
+		Data: raw,
+	})
+	if !errors.Is(err, crypto.ErrBadKeyType) {
+		t.Fatalf("PQ key without Algorithm field: err = %v, want ErrBadKeyType", err)
+	}
+}
+
+func TestUnmarshalCanonicalPublicKey(t *testing.T) {
+	_, pub := mlDSA65(t)
+	canonical, err := crypto.MarshalPublicKey(pub)
+	if err != nil {
+		t.Fatalf("marshal: %v", err)
+	}
+	if _, err := crypto.UnmarshalCanonicalPublicKey(canonical); err != nil {
+		t.Fatalf("canonical key rejected: %v", err)
+	}
+
+	raw, _ := pub.Raw()
+	alg := crypto.AlgorithmMLDSA65
+	altBytes, err := protowireAppendAltKey(raw, alg)
+	if err != nil {
+		t.Fatalf("encode alt key: %v", err)
+	}
+	// Standard UnmarshalPublicKey accepts ALGORITHM_EXT, but canonical rejects it.
+	if _, err := crypto.UnmarshalPublicKey(altBytes); err != nil {
+		t.Fatalf("UnmarshalPublicKey rejected valid ALGORITHM_EXT wire form: %v", err)
+	}
+	if _, err := crypto.UnmarshalCanonicalPublicKey(altBytes); !errors.Is(err, crypto.ErrNonCanonicalKey) {
+		t.Fatalf("UnmarshalCanonicalPublicKey(ALGORITHM_EXT) err = %v, want ErrNonCanonicalKey", err)
+	}
+
+	// Trailing unknown protobuf field must also be rejected as non-canonical.
+	withTrailing := protowire.AppendTag(append([]byte(nil), canonical...), 99, protowire.VarintType)
+	withTrailing = protowire.AppendVarint(withTrailing, 1)
+	if _, err := crypto.UnmarshalCanonicalPublicKey(withTrailing); !errors.Is(err, crypto.ErrNonCanonicalKey) {
+		t.Fatalf("UnmarshalCanonicalPublicKey(trailing field) err = %v, want ErrNonCanonicalKey", err)
+	}
+}
+
+func protowireAppendAltKey(raw []byte, alg uint32) ([]byte, error) {
+	var b []byte
+	b = protowire.AppendTag(b, 1, protowire.VarintType)
+	b = protowire.AppendVarint(b, uint64(pb.KeyType_ALGORITHM_EXT))
+	b = protowire.AppendTag(b, 2, protowire.BytesType)
+	b = protowire.AppendBytes(b, raw)
+	b = protowire.AppendTag(b, 3, protowire.Fixed32Type)
+	b = protowire.AppendFixed32(b, alg)
+	return b, nil
+}
+
+func TestGeneratePQKeyWithNilReader(t *testing.T) {
+	priv, pub, err := crypto.GenerateMLDSA65Key(nil)
+	if err != nil || priv == nil || pub == nil {
+		t.Fatalf("GenerateMLDSA65Key(nil) failed: %v", err)
+	}
+	privSLH, pubSLH, err := crypto.GenerateSLHDSASHA2128sKey(nil)
+	if err != nil || privSLH == nil || pubSLH == nil {
+		t.Fatalf("GenerateSLHDSASHA2128sKey(nil) failed: %v", err)
+	}
+}
+
+func TestCorruptedMLDSAPrivateKeyRejected(t *testing.T) {
+	priv, _ := mlDSA65(t)
+	raw, err := priv.Raw()
+	if err != nil {
+		t.Fatalf("raw: %v", err)
+	}
+	// Flip a byte inside tr (offset 64..128 in packed ML-DSA-65 private key).
+	corrupted := append([]byte(nil), raw...)
+	corrupted[72] ^= 0xFF
+	if _, err := crypto.UnmarshalMLDSA65PrivateKey(corrupted); err == nil {
+		t.Fatal("corrupted ML-DSA-65 private key (bad tr) was accepted")
+	}
+}

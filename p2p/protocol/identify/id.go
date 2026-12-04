@@ -46,7 +46,9 @@ const (
 	ServiceName = "libp2p.identify"
 
 	legacyIDSize          = 2 * 1024
-	signedIDSize          = 8 * 1024
+	// signedIDSize is sized to accommodate post-quantum SignedPeerRecords
+	// (ML-DSA-87 ~7.4 KiB + addrs, SLH-DSA-256f ~50 KiB).
+	signedIDSize          = 64 * 1024
 	maxOwnIdentifyMsgSize = 4 * 1024 // smaller than what we accept. This is 4k to be compatible with rust-libp2p
 	maxMessages           = 10
 	maxPushConcurrency    = 32

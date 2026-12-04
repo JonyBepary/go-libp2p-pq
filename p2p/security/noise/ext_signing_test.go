@@ -29,6 +29,18 @@ func TestExtensionsDigest(t *testing.T) {
 	// the difference from a non-empty one.
 	require.Equal(t, extensionsDigest(nil), extensionsDigest(&pb.NoiseExtensions{}))
 	require.NotEqual(t, extensionsDigest(nil), extensionsDigest(a))
+
+	// Moving an item across repeated-field boundaries must change the digest.
+	e1 := &pb.NoiseExtensions{
+		StreamMuxers:           []string{"a", "b"},
+		WebtransportCerthashes: nil,
+	}
+	e2 := &pb.NoiseExtensions{
+		StreamMuxers:           []string{"a"},
+		WebtransportCerthashes: [][]byte{[]byte("b")},
+	}
+	require.NotEqual(t, extensionsDigest(e1), extensionsDigest(e2),
+		"extensionsDigest collided across StreamMuxers/WebtransportCerthashes boundary")
 }
 
 // The handshake payload signature must cover both the stage-0 extensions and

@@ -43,9 +43,9 @@ func kemSchemeForAlgorithm(alg KEMAlgorithm) (kem.Scheme, string, error) {
 	case KEMAlgorithmMLKEM768X25519:
 		return hybrid.X25519MLKEM768(), "ML-KEM-768+X25519", nil
 	case KEMAlgorithmMLKEM512X25519:
-		return hybrid.Kyber512X25519(), "ML-KEM-512+X25519", nil
+		return mlkem512X25519Scheme, "ML-KEM-512+X25519", nil
 	case KEMAlgorithmMLKEM1024X448:
-		return hybrid.Kyber1024X448(), "ML-KEM-1024+X448", nil
+		return mlkem1024X448Scheme, "ML-KEM-1024+X448", nil
 	default:
 		return nil, "", fmt.Errorf("unknown KEM algorithm: %d", alg)
 	}

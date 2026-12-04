@@ -23,6 +23,8 @@
 package crypto
 
 import (
+	"crypto/rand"
+	"errors"
 	"fmt"
 	"io"
 
@@ -64,8 +66,14 @@ func (k *pqSignPrivKey) Sign(msg []byte) (sig []byte, err error) {
 }
 
 func (k *pqSignPrivKey) GetPublic() PubKey {
-	// crypto.Signer.Public() returns the public key; cast to sign.PublicKey.
+	// Re-unmarshal from packed public bytes so tr = SHAKE256(pk) is always
+	// derived from the canonical public key rather than aliasing sk.tr directly.
 	pub := k.sk.Public().(sign.PublicKey)
+	if raw, err := pub.MarshalBinary(); err == nil {
+		if canonicalPub, err := k.scheme.UnmarshalBinaryPublicKey(raw); err == nil {
+			pub = canonicalPub
+		}
+	}
 	return &pqSignPubKey{scheme: k.scheme, pk: pub, keyType: k.keyType}
 }
 
@@ -88,9 +96,11 @@ func (k *pqSignPubKey) Verify(data, sig []byte) (ok bool, err error) {
 }
 
 // generatePQKey generates a key pair using the given scheme and io.Reader.
-// If src provides enough bytes for a seed, DeriveKey is used; otherwise
-// GenerateKey (which uses crypto/rand internally) is called.
+// If src is nil, crypto/rand.Reader is used.
 func generatePQKey(scheme sign.Scheme, src io.Reader, keyType pb.KeyType) (PrivKey, PubKey, error) {
+	if src == nil {
+		src = rand.Reader
+	}
 	seed := make([]byte, scheme.SeedSize())
 	if _, err := io.ReadFull(src, seed); err != nil {
 		return nil, nil, fmt.Errorf("reading seed for %s: %w", scheme.Name(), err)
@@ -157,17 +167,37 @@ func UnmarshalMLDSA87PublicKey(data []byte) (PubKey, error) {
 	return unmarshalPQPublicKey(mldsa87.Scheme(), pb.KeyType_MLDSA87, data)
 }
 
+// unmarshalMLDSAPrivateKey unmarshals an ML-DSA private key and verifies
+// internal key consistency (tr = SHAKE256(pk) and t0/s1/s2 agreement) so a
+// corrupted or tampered private key fails at load time instead of producing
+// unverifiable signatures.
+func unmarshalMLDSAPrivateKey(scheme sign.Scheme, keyType pb.KeyType, data []byte) (PrivKey, error) {
+	priv, err := unmarshalPQPrivateKey(scheme, keyType, data)
+	if err != nil {
+		return nil, err
+	}
+	sig, err := priv.Sign([]byte("libp2p-mldsa-key-check"))
+	if err != nil {
+		return nil, fmt.Errorf("inconsistent %s private key: %w", scheme.Name(), err)
+	}
+	ok, err := priv.GetPublic().Verify([]byte("libp2p-mldsa-key-check"), sig)
+	if err != nil || !ok {
+		return nil, errors.New("inconsistent ML-DSA private key: derived public key failed self-check")
+	}
+	return priv, nil
+}
+
 // UnmarshalMLDSA44PrivateKey parses an ML-DSA-44 private key from raw bytes.
 func UnmarshalMLDSA44PrivateKey(data []byte) (PrivKey, error) {
-	return unmarshalPQPrivateKey(mldsa44.Scheme(), pb.KeyType_MLDSA44, data)
+	return unmarshalMLDSAPrivateKey(mldsa44.Scheme(), pb.KeyType_MLDSA44, data)
 }
 
 // UnmarshalMLDSA65PrivateKey parses an ML-DSA-65 private key from raw bytes.
 func UnmarshalMLDSA65PrivateKey(data []byte) (PrivKey, error) {
-	return unmarshalPQPrivateKey(mldsa65.Scheme(), pb.KeyType_MLDSA65, data)
+	return unmarshalMLDSAPrivateKey(mldsa65.Scheme(), pb.KeyType_MLDSA65, data)
 }
 
 // UnmarshalMLDSA87PrivateKey parses an ML-DSA-87 private key from raw bytes.
 func UnmarshalMLDSA87PrivateKey(data []byte) (PrivKey, error) {
-	return unmarshalPQPrivateKey(mldsa87.Scheme(), pb.KeyType_MLDSA87, data)
+	return unmarshalMLDSAPrivateKey(mldsa87.Scheme(), pb.KeyType_MLDSA87, data)
 }

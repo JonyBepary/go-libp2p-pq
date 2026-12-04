@@ -15,6 +15,7 @@ import (
 	"math/big"
 	"os"
 	"runtime/debug"
+	"slices"
 	"time"
 
 	ic "github.com/libp2p/go-libp2p/core/crypto"
@@ -124,10 +125,26 @@ func NewIdentity(privKey ic.PrivKey, opts ...IdentityOption) (*Identity, error) 
 		return nil, err
 	}
 
-	// Build CurvePreferences: prepend PQ groups before classical defaults.
+	// Build CurvePreferences: prepend PQ groups before classical defaults so
+	// peers without PQ key-share support can still fall back as documented.
+	// Security note: TLS 1.3 CertificateVerify still uses an X.509 ECDSA P-256
+	// certificate key (keyToCertificate) because Go crypto/x509 does not yet
+	// implement FIPS 204 ML-DSA certificate signatures. /tls therefore protects
+	// key exchange against passive HNDL adversaries, whereas post-quantum
+	// authentication against an active quantum adversary requires /noise.
 	var curvePrefs []tls.CurveID
-	for _, g := range config.PQKEMGroups {
-		curvePrefs = append(curvePrefs, tls.CurveID(g))
+	if len(config.PQKEMGroups) > 0 {
+		for _, g := range config.PQKEMGroups {
+			cid := tls.CurveID(g)
+			if !slices.Contains(curvePrefs, cid) {
+				curvePrefs = append(curvePrefs, cid)
+			}
+		}
+		for _, fallback := range []tls.CurveID{tls.X25519, tls.CurveP256, tls.CurveP384} {
+			if !slices.Contains(curvePrefs, fallback) {
+				curvePrefs = append(curvePrefs, fallback)
+			}
+		}
 	}
 
 	return &Identity{

@@ -15,7 +15,8 @@ import (
 	ma "github.com/multiformats/go-multiaddr"
 )
 
-const maxMessageSize = 4096
+// maxMessageSize accommodates post-quantum reservation vouchers (ML-DSA / SLH-DSA).
+const maxMessageSize = 64 * 1024
 
 var DialTimeout = time.Minute
 var DialRelayTimeout = 5 * time.Second

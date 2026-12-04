@@ -4,10 +4,12 @@
 package crypto
 
 import (
+	"bytes"
 	"crypto/rand"
 	"crypto/subtle"
 	"encoding/base64"
 	"errors"
+	"fmt"
 	"io"
 
 	"github.com/libp2p/go-libp2p/core/crypto/pb"
@@ -61,6 +63,8 @@ const (
 var (
 	// ErrBadKeyType is returned when a key is not supported
 	ErrBadKeyType = errors.New("invalid or unsupported key type")
+	// ErrNonCanonicalKey is returned when serialized key bytes differ from MarshalPublicKey output
+	ErrNonCanonicalKey = errors.New("non-canonical public key encoding")
 	// KeyTypes is a list of supported keys
 	KeyTypes = []int{
 		RSA,
@@ -208,6 +212,25 @@ func UnmarshalPublicKey(data []byte) (PubKey, error) {
 	}
 
 	return PublicKeyFromProto(pmes)
+}
+
+// UnmarshalCanonicalPublicKey parses a protobuf-serialized public key and
+// verifies that data matches the exact canonical output of MarshalPublicKey.
+// Use this when hashing or indexing the serialized key bytes as an identity or
+// account address so alternative protobuf encodings cannot alias the same key.
+func UnmarshalCanonicalPublicKey(data []byte) (PubKey, error) {
+	pk, err := UnmarshalPublicKey(data)
+	if err != nil {
+		return nil, err
+	}
+	canonical, err := MarshalPublicKey(pk)
+	if err != nil {
+		return nil, err
+	}
+	if !bytes.Equal(data, canonical) {
+		return nil, fmt.Errorf("%w: got %d bytes, canonical is %d bytes", ErrNonCanonicalKey, len(data), len(canonical))
+	}
+	return pk, nil
 }
 
 // PublicKeyFromProto converts an unserialized protobuf PublicKey message

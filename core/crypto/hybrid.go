@@ -7,12 +7,18 @@
 // valid: breaking either family alone does not break authenticity.
 //
 // The hybrid scheme signs a fixed 32-byte digest. Arbitrary messages are
-// therefore reduced with a domain-separated SHA3-256 first; without the domain
-// separator a gossip signature could be replayed as a block or vote signature.
+// reduced with a domain-separated SHA3-256 that also absorbs the full 1408-byte
+// composite public key (the BUFF transform, Cremers et al., IEEE S&P 2021).
+// Binding the composite public key into the digest makes the hybrid scheme
+// non-separable: an attacker cannot lift the Ed25519 signature component and
+// pair it with attacker-chosen ML-DSA/SLH-DSA keys under a different composite
+// public key. Callers must still apply protocol-level domain separation (e.g.
+// Noise/PubSub/Envelope/consensus prefixes) between distinct message types.
 package crypto
 
 import (
 	"crypto/rand"
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"io"
@@ -24,7 +30,7 @@ import (
 	"github.com/libp2p/go-libp2p/core/internal/catch"
 )
 
-// HybridDomainSeparator is prepended to every message before hashing.
+// HybridDomainSeparator is prepended before public-key binding and message hashing.
 const HybridDomainSeparator = "pqs-libp2p-hybrid-v1"
 
 func init() {
@@ -33,10 +39,15 @@ func init() {
 }
 
 // hybridDigest reduces an arbitrary message to the 32-byte digest the hybrid
-// scheme signs, with domain separation.
-func hybridDigest(msg []byte) [32]byte {
+// scheme signs, binding both the domain separator and the full composite public
+// key (BUFF transform) so component signatures cannot be transplanted across keys.
+func hybridDigest(pkBytes, msg []byte) [32]byte {
 	h := sha3.New256()
 	_, _ = h.Write([]byte(HybridDomainSeparator))
+	var pkLen [4]byte
+	binary.BigEndian.PutUint32(pkLen[:], uint32(len(pkBytes)))
+	_, _ = h.Write(pkLen[:])
+	_, _ = h.Write(pkBytes)
 	_, _ = h.Write(msg)
 	var out [32]byte
 	copy(out[:], h.Sum(nil))
@@ -44,7 +55,8 @@ func hybridDigest(msg []byte) [32]byte {
 }
 
 type hybridPrivKey struct {
-	sk *hybrid.PrivateKey
+	sk      *hybrid.PrivateKey
+	pkBytes []byte
 }
 
 func (k *hybridPrivKey) Type() pb.KeyType { return pb.KeyType_HYBRID_ED25519_MLDSA44 }
@@ -55,7 +67,7 @@ func (k *hybridPrivKey) Equals(o Key) bool { return basicEquals(k, o) }
 
 func (k *hybridPrivKey) Sign(msg []byte) (sig []byte, err error) {
 	defer func() { catch.HandlePanic(recover(), &err, "hybrid signing") }()
-	digest := hybridDigest(msg)
+	digest := hybridDigest(k.pkBytes, msg)
 	return hybrid.SignCompact(k.sk, rand.Reader, digest[:])
 }
 
@@ -66,11 +78,14 @@ func (k *hybridPrivKey) GetPublic() PubKey {
 		// cannot arise from a key constructed through this package.
 		panic(fmt.Sprintf("hybrid private key is inconsistent: %v", err))
 	}
-	return &hybridPubKey{pk: pub}
+	rawCopy := make([]byte, len(k.pkBytes))
+	copy(rawCopy, k.pkBytes)
+	return &hybridPubKey{pk: pub, pkBytes: rawCopy}
 }
 
 type hybridPubKey struct {
-	pk *hybrid.PublicKey
+	pk      *hybrid.PublicKey
+	pkBytes []byte
 }
 
 func (k *hybridPubKey) Type() pb.KeyType { return pb.KeyType_HYBRID_ED25519_MLDSA44 }
@@ -81,7 +96,7 @@ func (k *hybridPubKey) Equals(o Key) bool { return basicEquals(k, o) }
 
 func (k *hybridPubKey) Verify(data, sig []byte) (ok bool, err error) {
 	defer func() { catch.HandlePanic(recover(), &err, "hybrid verification") }()
-	digest := hybridDigest(data)
+	digest := hybridDigest(k.pkBytes, data)
 	return hybrid.VerifyCompact(k.pk, digest[:], sig), nil
 }
 
@@ -94,7 +109,13 @@ func GenerateHybridEd25519MLDSA44Key(src io.Reader) (PrivKey, PubKey, error) {
 	if err != nil {
 		return nil, nil, fmt.Errorf("generate hybrid key: %w", err)
 	}
-	return &hybridPrivKey{sk: priv}, &hybridPubKey{pk: pub}, nil
+	pkBytes, err := pub.MarshalBinary()
+	if err != nil {
+		return nil, nil, fmt.Errorf("marshal hybrid public key: %w", err)
+	}
+	privPkCopy := make([]byte, len(pkBytes))
+	copy(privPkCopy, pkBytes)
+	return &hybridPrivKey{sk: priv, pkBytes: privPkCopy}, &hybridPubKey{pk: pub, pkBytes: pkBytes}, nil
 }
 
 // UnmarshalHybridEd25519MLDSA44PublicKey parses a hybrid public key.
@@ -106,7 +127,11 @@ func UnmarshalHybridEd25519MLDSA44PublicKey(data []byte) (PubKey, error) {
 	if pk == nil {
 		return nil, errors.New("nil hybrid public key")
 	}
-	return &hybridPubKey{pk: pk}, nil
+	pkBytes, err := pk.MarshalBinary()
+	if err != nil {
+		return nil, err
+	}
+	return &hybridPubKey{pk: pk, pkBytes: pkBytes}, nil
 }
 
 // UnmarshalHybridEd25519MLDSA44PrivateKey parses a hybrid private key.
@@ -118,5 +143,13 @@ func UnmarshalHybridEd25519MLDSA44PrivateKey(data []byte) (PrivKey, error) {
 	if sk == nil {
 		return nil, errors.New("nil hybrid private key")
 	}
-	return &hybridPrivKey{sk: sk}, nil
+	pub, err := sk.GetPublicKey()
+	if err != nil {
+		return nil, err
+	}
+	pkBytes, err := pub.MarshalBinary()
+	if err != nil {
+		return nil, err
+	}
+	return &hybridPrivKey{sk: sk, pkBytes: pkBytes}, nil
 }

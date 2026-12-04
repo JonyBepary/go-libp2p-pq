@@ -107,19 +107,42 @@ func WithPQKEM(alg KEMAlgorithm) SessionOption {
 // If p is empty, connections from any peer are accepted.
 func (i *SessionTransport) SecureInbound(ctx context.Context, insecure net.Conn, p peer.ID) (sec.SecureConn, error) {
 	checkPeerID := !i.disablePeerIDCheck && p != ""
-	c, err := newSecureSession(i.t, ctx, insecure, p, i.prologue, i.initiatorEarlyDataHandler, i.responderEarlyDataHandler, false, checkPeerID, i.pqKEMEnabled, i.kemAlgorithm, i.requirePQKEM)
+	responderEDH := i.responderEarlyDataHandler
+	var defaultEDH *transportEarlyDataHandler
+	if responderEDH == nil && i.t != nil && len(i.t.muxers) > 0 {
+		defaultEDH = newTransportEDH(i.t)
+		responderEDH = defaultEDH
+	}
+	c, err := newSecureSession(i.t, ctx, insecure, p, i.prologue, i.initiatorEarlyDataHandler, responderEDH, false, checkPeerID, i.pqKEMEnabled, i.kemAlgorithm, i.requirePQKEM)
 	if err != nil {
 		addr, maErr := manet.FromNetAddr(insecure.RemoteAddr())
 		if maErr == nil {
 			canonicallog.LogPeerStatus(100, p, addr, "handshake_failure", "noise", "err", err.Error())
 		}
+		return c, err
 	}
-	return c, err
+	if defaultEDH != nil {
+		return SessionWithConnState(c, defaultEDH.MatchMuxers(false)), nil
+	}
+	return c, nil
 }
 
 // SecureOutbound runs the Noise handshake as the initiator.
 func (i *SessionTransport) SecureOutbound(ctx context.Context, insecure net.Conn, p peer.ID) (sec.SecureConn, error) {
-	return newSecureSession(i.t, ctx, insecure, p, i.prologue, i.initiatorEarlyDataHandler, i.responderEarlyDataHandler, true, !i.disablePeerIDCheck, i.pqKEMEnabled, i.kemAlgorithm, i.requirePQKEM)
+	initiatorEDH := i.initiatorEarlyDataHandler
+	var defaultEDH *transportEarlyDataHandler
+	if initiatorEDH == nil && i.t != nil && len(i.t.muxers) > 0 {
+		defaultEDH = newTransportEDH(i.t)
+		initiatorEDH = defaultEDH
+	}
+	c, err := newSecureSession(i.t, ctx, insecure, p, i.prologue, initiatorEDH, i.responderEarlyDataHandler, true, !i.disablePeerIDCheck, i.pqKEMEnabled, i.kemAlgorithm, i.requirePQKEM)
+	if err != nil {
+		return c, err
+	}
+	if defaultEDH != nil {
+		return SessionWithConnState(c, defaultEDH.MatchMuxers(true)), nil
+	}
+	return c, nil
 }
 
 func (i *SessionTransport) ID() protocol.ID {

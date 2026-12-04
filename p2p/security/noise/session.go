@@ -44,10 +44,12 @@ type secureSession struct {
 	initiatorEarlyDataHandler, responderEarlyDataHandler EarlyDataHandler
 
 	// PQ KEM settings
-	pqKEMEnabled    bool
-	kemAlgorithm    KEMAlgorithm
-	pqKEMNegotiated bool
-	requirePQKEM    bool
+	pqKEMEnabled      bool
+	kemAlgorithm      KEMAlgorithm
+	pqKEMNegotiated   bool
+	negotiatedKEMAlg  string
+	requirePQKEM      bool
+	peerUsedLegacySig bool
 
 	// ConnectionState holds state information related to the secureSession entity.
 	connectionState network.ConnectionState
