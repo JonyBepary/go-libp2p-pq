@@ -15,7 +15,7 @@ import (
 	ma "github.com/multiformats/go-multiaddr"
 )
 
-const maxMessageSize = 4096
+const maxMessageSize = 64 * 1024 // Accommodates PQ ReservationVouchers (ML-DSA-87, SLH-DSA-256f)
 
 var DialTimeout = time.Minute
 var DialRelayTimeout = 5 * time.Second
