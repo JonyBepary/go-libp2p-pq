@@ -35,8 +35,34 @@ type Transport struct {
 
 var _ sec.SecureTransport = &Transport{}
 
+type transportConfig struct {
+	identityOpts []IdentityOption
+}
+
+// Option configures a Transport constructed via NewWithOptions.
+type Option func(*transportConfig)
+
+// WithIdentityOptions passes IdentityOption settings to the transport's Identity.
+func WithIdentityOptions(opts ...IdentityOption) Option {
+	return func(c *transportConfig) {
+		c.identityOpts = append(c.identityOpts, opts...)
+	}
+}
+
 // New creates a TLS encrypted transport
 func New(id protocol.ID, key ci.PrivKey, muxers []tptu.StreamMuxer) (*Transport, error) {
+	return NewWithOptions(id, key, muxers)
+}
+
+// NewWithOptions creates a TLS encrypted transport with the given Transport options.
+func NewWithOptions(id protocol.ID, key ci.PrivKey, muxers []tptu.StreamMuxer, opts ...Option) (*Transport, error) {
+	var cfg transportConfig
+	for _, opt := range opts {
+		if opt != nil {
+			opt(&cfg)
+		}
+	}
+
 	localPeer, err := peer.IDFromPrivateKey(key)
 	if err != nil {
 		return nil, err
@@ -52,12 +78,21 @@ func New(id protocol.ID, key ci.PrivKey, muxers []tptu.StreamMuxer) (*Transport,
 		muxers:     muxerIDs,
 	}
 
-	identity, err := NewIdentity(key)
+	identity, err := NewIdentity(key, cfg.identityOpts...)
 	if err != nil {
 		return nil, err
 	}
 	t.identity = identity
 	return t, nil
+}
+
+// NewWithIdentityOptions returns a libp2p.Security-compatible constructor configured
+// with the provided IdentityOption values.
+func NewWithIdentityOptions(opts ...IdentityOption) func(protocol.ID, ci.PrivKey, []tptu.StreamMuxer) (*Transport, error) {
+	copied := append([]IdentityOption(nil), opts...)
+	return func(id protocol.ID, key ci.PrivKey, muxers []tptu.StreamMuxer) (*Transport, error) {
+		return NewWithOptions(id, key, muxers, WithIdentityOptions(copied...))
+	}
 }
 
 // SecureInbound runs the TLS handshake as a server.
