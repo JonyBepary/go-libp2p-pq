@@ -36,7 +36,7 @@ const (
 	relayHopTag      = "relay-v2-hop"
 	relayHopTagValue = 2
 
-	maxMessageSize = 4096
+	maxMessageSize = 64 * 1024 // Accommodates PQ ReservationVouchers (ML-DSA-87, SLH-DSA-256f)
 )
 
 var log = logging.Logger("relay")
