@@ -15,6 +15,7 @@ import (
 	"math/big"
 	"os"
 	"runtime/debug"
+	"slices"
 	"time"
 
 	ic "github.com/libp2p/go-libp2p/core/crypto"
@@ -39,14 +40,64 @@ type Identity struct {
 	config tls.Config
 }
 
+// Hybrid post-quantum key exchange groups supported by Go 1.26's crypto/tls.
+const (
+	X25519MLKEM768     = tls.X25519MLKEM768
+	SecP256r1MLKEM768  = tls.SecP256r1MLKEM768
+	SecP384r1MLKEM1024 = tls.SecP384r1MLKEM1024
+)
+
+// DefaultPQKEMGroups returns the default ordered list of hybrid post-quantum
+// key exchange groups for TLS 1.3 handshakes.
+func DefaultPQKEMGroups() []tls.CurveID {
+	return []tls.CurveID{
+		tls.X25519MLKEM768,
+		tls.SecP256r1MLKEM768,
+		tls.SecP384r1MLKEM1024,
+	}
+}
+
+// IsPQKEMGroup reports whether id is a hybrid post-quantum key exchange group.
+func IsPQKEMGroup(id tls.CurveID) bool {
+	switch id {
+	case tls.X25519MLKEM768, tls.SecP256r1MLKEM768, tls.SecP384r1MLKEM1024:
+		return true
+	default:
+		return false
+	}
+}
+
 // IdentityConfig is used to configure an Identity
 type IdentityConfig struct {
-	CertTemplate *x509.Certificate
-	KeyLogWriter io.Writer
+	CertTemplate     *x509.Certificate
+	KeyLogWriter     io.Writer
+	CurvePreferences []tls.CurveID
+	RequirePQKEM     bool
 }
 
 // IdentityOption transforms an IdentityConfig to apply optional settings.
 type IdentityOption func(r *IdentityConfig)
+
+// WithPQKEMGroups sets preferred TLS 1.3 key exchange groups. If no groups are
+// provided, DefaultPQKEMGroups() is used. Unless WithRequirePQKEM is also set,
+// classical groups (X25519, P-256, P-384) are kept as fallbacks.
+func WithPQKEMGroups(groups ...tls.CurveID) IdentityOption {
+	return func(c *IdentityConfig) {
+		if len(groups) == 0 {
+			c.CurvePreferences = DefaultPQKEMGroups()
+			return
+		}
+		c.CurvePreferences = append([]tls.CurveID(nil), groups...)
+	}
+}
+
+// WithRequirePQKEM configures TLS 1.3 to accept only hybrid post-quantum key
+// exchange groups and fail closed if a peer does not support one.
+func WithRequirePQKEM() IdentityOption {
+	return func(c *IdentityConfig) {
+		c.RequirePQKEM = true
+	}
+}
 
 // WithCertTemplate specifies the template to use when generating a new certificate.
 func WithCertTemplate(template *x509.Certificate) IdentityOption {
@@ -67,6 +118,41 @@ func WithKeyLogWriter(w io.Writer) IdentityOption {
 	}
 }
 
+func resolveCurvePreferences(config IdentityConfig) ([]tls.CurveID, error) {
+	if config.RequirePQKEM {
+		if len(config.CurvePreferences) == 0 {
+			return DefaultPQKEMGroups(), nil
+		}
+		var filtered []tls.CurveID
+		for _, id := range config.CurvePreferences {
+			if IsPQKEMGroup(id) && !slices.Contains(filtered, id) {
+				filtered = append(filtered, id)
+			}
+		}
+		if len(filtered) == 0 {
+			return nil, errors.New("tls: WithRequirePQKEM configured with no hybrid post-quantum KEM groups")
+		}
+		return filtered, nil
+	}
+
+	if len(config.CurvePreferences) == 0 {
+		return nil, nil
+	}
+
+	var prefs []tls.CurveID
+	for _, id := range config.CurvePreferences {
+		if !slices.Contains(prefs, id) {
+			prefs = append(prefs, id)
+		}
+	}
+	for _, fallback := range []tls.CurveID{tls.X25519, tls.CurveP256, tls.CurveP384} {
+		if !slices.Contains(prefs, fallback) {
+			prefs = append(prefs, fallback)
+		}
+	}
+	return prefs, nil
+}
+
 // NewIdentity creates a new identity
 func NewIdentity(privKey ic.PrivKey, opts ...IdentityOption) (*Identity, error) {
 	config := IdentityConfig{}
@@ -74,7 +160,11 @@ func NewIdentity(privKey ic.PrivKey, opts ...IdentityOption) (*Identity, error) 
 		opt(&config)
 	}
 
-	var err error
+	curvePrefs, err := resolveCurvePreferences(config)
+	if err != nil {
+		return nil, err
+	}
+
 	if config.CertTemplate == nil {
 		config.CertTemplate, err = certTemplate()
 		if err != nil {
@@ -98,6 +188,7 @@ func NewIdentity(privKey ic.PrivKey, opts ...IdentityOption) (*Identity, error) 
 			NextProtos:             []string{alpn},
 			SessionTicketsDisabled: true,
 			KeyLogWriter:           config.KeyLogWriter,
+			CurvePreferences:       curvePrefs,
 		},
 	}, nil
 }
