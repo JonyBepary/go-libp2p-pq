@@ -29,6 +29,9 @@ var cipherSuite = noise.NewCipherSuite(noise.DH25519, noise.CipherChaChaPoly, no
 // runHandshake exchanges handshake messages with the remote peer to establish
 // a noise-libp2p session. It blocks until the handshake completes or fails.
 func (s *secureSession) runHandshake(ctx context.Context) (err error) {
+	if s.hfs {
+		return s.runHFSHandshake(ctx)
+	}
 	defer func() {
 		if rerr := recover(); rerr != nil {
 			fmt.Fprintf(os.Stderr, "caught panic: %s\n%s\n", rerr, debug.Stack())
@@ -147,7 +150,10 @@ func (s *secureSession) runHandshake(ctx context.Context) (err error) {
 //
 // It is called when the final handshake message is processed by
 // either sendHandshakeMessage or readHandshakeMessage.
-func (s *secureSession) setCipherStates(cs1, cs2 *noise.CipherState) {
+func (s *secureSession) setCipherStates(cs1, cs2 cipherState) {
+	if cs1 == nil || cs2 == nil {
+		return
+	}
 	if s.initiator {
 		s.enc = cs1
 		s.dec = cs2
