@@ -4,6 +4,7 @@
 package crypto
 
 import (
+	"bytes"
 	"crypto/rand"
 	"crypto/subtle"
 	"encoding/base64"
@@ -24,6 +25,10 @@ const (
 	Secp256k1
 	// ECDSA is an enum for the supported ECDSA key type
 	ECDSA
+	// PKIX is an enum for RFC 5280 SubjectPublicKeyInfo encoded public keys (specs#711)
+	PKIX = int(pb.KeyType_PKIX)
+	// PKCS8 is an enum for RFC 5958 PrivateKeyInfo encoded private keys (specs#711)
+	PKCS8 = int(pb.KeyType_PKCS8)
 )
 
 var (
@@ -50,6 +55,7 @@ var PubKeyUnmarshallers = map[pb.KeyType]PubKeyUnmarshaller{
 	pb.KeyType_Ed25519:   UnmarshalEd25519PublicKey,
 	pb.KeyType_Secp256k1: UnmarshalSecp256k1PublicKey,
 	pb.KeyType_ECDSA:     UnmarshalECDSAPublicKey,
+	pb.KeyType_PKIX:      UnmarshalPKIXPublicKey,
 }
 
 // PrivKeyUnmarshallers is a map of unmarshallers by key type
@@ -58,6 +64,7 @@ var PrivKeyUnmarshallers = map[pb.KeyType]PrivKeyUnmarshaller{
 	pb.KeyType_Ed25519:   UnmarshalEd25519PrivateKey,
 	pb.KeyType_Secp256k1: UnmarshalSecp256k1PrivateKey,
 	pb.KeyType_ECDSA:     UnmarshalECDSAPrivateKey,
+	pb.KeyType_PKCS8:     UnmarshalPKCS8PrivateKey,
 }
 
 // Key represents a crypto key that can be compared to another key
@@ -128,6 +135,23 @@ func UnmarshalPublicKey(data []byte) (PubKey, error) {
 	}
 
 	return PublicKeyFromProto(pmes)
+}
+
+// UnmarshalCanonicalPublicKey unmarshals a serialized protobuf PublicKey and
+// verifies that data matches its canonical re-serialization byte-for-byte.
+func UnmarshalCanonicalPublicKey(data []byte) (PubKey, error) {
+	pk, err := UnmarshalPublicKey(data)
+	if err != nil {
+		return nil, err
+	}
+	canonical, err := MarshalPublicKey(pk)
+	if err != nil {
+		return nil, err
+	}
+	if !bytes.Equal(data, canonical) {
+		return nil, errors.New("non-canonical public key encoding")
+	}
+	return pk, nil
 }
 
 // PublicKeyFromProto converts an unserialized protobuf PublicKey message
