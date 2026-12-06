@@ -7,8 +7,6 @@ import (
 	"sync"
 	"time"
 
-	"github.com/flynn/noise"
-
 	"github.com/libp2p/go-libp2p/core/crypto"
 	"github.com/libp2p/go-libp2p/core/network"
 	"github.com/libp2p/go-libp2p/core/peer"
@@ -18,6 +16,7 @@ import (
 type secureSession struct {
 	initiator   bool
 	checkPeerID bool
+	hfs         bool
 
 	localID   peer.ID
 	localKey  crypto.PrivKey
@@ -35,8 +34,8 @@ type secureSession struct {
 	qbuf  []byte  // queued bytes buffer.
 	rlen  [2]byte // work buffer to read in the incoming message length.
 
-	enc *noise.CipherState
-	dec *noise.CipherState
+	enc cipherState
+	dec cipherState
 
 	// noise prologue
 	prologue []byte
@@ -54,6 +53,7 @@ func newSecureSession(tpt *Transport, ctx context.Context, insecure net.Conn, re
 		insecureConn:              insecure,
 		insecureReader:            bufio.NewReader(insecure),
 		initiator:                 initiator,
+		hfs:                       tpt.hfs,
 		localID:                   tpt.localID,
 		localKey:                  tpt.privateKey,
 		remoteID:                  remote,

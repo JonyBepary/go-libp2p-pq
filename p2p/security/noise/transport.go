@@ -25,6 +25,7 @@ type Transport struct {
 	localID    peer.ID
 	privateKey crypto.PrivKey
 	muxers     []protocol.ID
+	hfs        bool
 }
 
 var _ sec.SecureTransport = &Transport{}
